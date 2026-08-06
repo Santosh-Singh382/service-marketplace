@@ -1,0 +1,245 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return signedIn()
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    function isApprovedProvider() {
+      return signedIn()
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.verificationStatus in ['approved', 'verified'];
+    }
+
+    // Users — each user manages their own profile document; admins may
+    // moderate (verify providers, block/unblock and delete accounts).
+    match /users/{userId} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.auth.uid == userId;
+      allow update: if signedIn()
+                    && (request.auth.uid == userId || isAdmin());
+      allow delete: if isAdmin();
+    }
+
+    // Services — active listings are public; providers manage their own and
+    // only APPROVED providers may publish. Admins may disable or delete any
+    // listing.
+    match /services/{serviceId} {
+      allow read: if resource.data.status == 'active'
+                 || (signedIn() && resource.data.providerId == request.auth.uid)
+                 || isAdmin();
+      allow create: if isApprovedProvider()
+                    && request.resource.data.providerId == request.auth.uid;
+      allow update: if signedIn()
+                    && (resource.data.providerId == request.auth.uid || isAdmin());
+      allow delete: if signedIn()
+                    && (resource.data.providerId == request.auth.uid || isAdmin());
+    }
+
+    // Bookings — customers create and manage their own; providers manage
+    // bookings for their services. Admins can read, update and delete any.
+    match /bookings/{bookingId} {
+      allow create: if signedIn()
+                    && request.resource.data.customerId == request.auth.uid
+                    && request.resource.data.status == 'pending';
+      allow read: if signedIn()
+                  && (resource.data.customerId == request.auth.uid
+                      || resource.data.providerId == request.auth.uid
+                      || isAdmin());
+      allow update: if signedIn() && (
+                        resource.data.providerId == request.auth.uid
+                        || (resource.data.customerId == request.auth.uid
+                            && request.resource.data.status in ['pending', 'cancelled'])
+                        || isAdmin());
+      allow delete: if isAdmin();
+    }
+
+    // Notifications — users read/update/delete only their own. Creation is
+    // allowed for signed-in users because the client raises notifications on
+    // behalf of other parties (e.g. a customer booking a provider).
+    match /notifications/{notificationId} {
+      allow create: if signedIn();
+      allow read: if signedIn() && resource.data.userId == request.auth.uid;
+      allow update: if signedIn() && resource.data.userId == request.auth.uid;
+      allow delete: if signedIn() && resource.data.userId == request.auth.uid;
+    }
+
+    // Reviews — authors edit their own; providers may reply to reviews on
+    // their services; admins can moderate (delete).
+    match /reviews/{reviewId} {
+      allow create: if signedIn();
+      allow read: if signedIn();
+      allow update: if signedIn()
+                    && (resource.data.authorId == request.auth.uid
+                        || resource.data.providerId == request.auth.uid
+                        || isAdmin());
+      allow delete: if signedIn()
+                    && (resource.data.authorId == request.auth.uid || isAdmin());
+    }
+
+    // Conversations — only the two parties in a conversation can read or
+    // write it; admins may moderate.
+    function isParticipant(conversationId) {
+      let conv = get(/databases/$(database)/documents/conversations/$(conversationId)).data;
+      return conv.customerId == request.auth.uid
+        || conv.providerId == request.auth.uid;
+    }
+
+    match /conversations/{conversationId} {
+      allow read: if signedIn() && isParticipant(conversationId);
+      allow create: if signedIn()
+                    && (request.resource.data.customerId == request.auth.uid
+                        || request.resource.data.providerId == request.auth.uid);
+      allow update: if signedIn() && isParticipant(conversationId);
+      allow delete: if isAdmin();
+    }
+
+    match /conversations/{conversationId}/messages/{messageId} {
+      allow read: if signedIn() && isParticipant(conversationId);
+      allow create: if signedIn()
+                    && isParticipant(conversationId)
+                    && request.resource.data.senderId == request.auth.uid;
+      allow update: if signedIn() && isParticipant(conversationId);
+      allow delete: if false;
+    }
+
+    // Wallets — users manage their own wallet and transaction ledger; admins
+    // can read every wallet (for payout reconciliation).
+    match /wallets/{userId} {
+      allow create: if signedIn() && request.auth.uid == userId;
+      allow read: if signedIn() && (request.auth.uid == userId || isAdmin());
+      allow update: if signedIn() && (request.auth.uid == userId || isAdmin());
+      allow delete: if false;
+    }
+
+    match /wallets/{userId}/transactions/{transactionId} {
+      allow create: if signedIn() && (request.auth.uid == userId || isAdmin());
+      allow read: if signedIn() && (request.auth.uid == userId || isAdmin());
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // Coupons — any signed-in user can browse active coupons; only admins
+    // create, edit or retire them.
+    match /coupons/{couponId} {
+      allow read: if signedIn();
+      allow create: if isAdmin();
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // Complaints — users submit and read their own; admins resolve them.
+    match /complaints/{complaintId} {
+      allow create: if signedIn()
+                    && request.resource.data.userId == request.auth.uid;
+      allow read: if signedIn()
+                  && (resource.data.userId == request.auth.uid || isAdmin());
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // Payments — customers record their own payments; customers/providers read
+    // their own, providers may confirm cash collection, admins reconcile all.
+    match /payments/{paymentId} {
+      allow create: if signedIn()
+                    && request.resource.data.customerId == request.auth.uid
+                    && request.resource.data.paymentStatus in ['pending', 'paid'];
+      allow read: if signedIn() && (
+                        resource.data.customerId == request.auth.uid
+                        || resource.data.providerId == request.auth.uid
+                        || isAdmin());
+      allow update: if signedIn() && (
+                        resource.data.providerId == request.auth.uid
+                        || isAdmin());
+      allow delete: if isAdmin();
+    }
+
+    // Invoices — generated for a customer's payment; the two parties in the
+    // transaction (and admins) can read them, admins may moderate.
+    match /invoices/{invoiceId} {
+      allow create: if signedIn()
+                    && request.resource.data.customerId == request.auth.uid;
+      allow read: if signedIn() && (
+                        resource.data.customerId == request.auth.uid
+                        || resource.data.providerId == request.auth.uid
+                        || isAdmin());
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // Device notification tokens — users manage their own tokens.
+    match /userNotificationTokens/{tokenId} {
+      allow create: if signedIn();
+      allow read: if signedIn() && resource.data.userId == request.auth.uid;
+      allow update: if signedIn() && resource.data.userId == request.auth.uid;
+      allow delete: if signedIn() && resource.data.userId == request.auth.uid;
+    }
+
+    // Support tickets — anyone can open one; admins can read, update and
+    // resolve every ticket. Authors can read their own tickets.
+    match /support/{ticketId} {
+      allow create: if signedIn()
+                    && request.resource.data.userId == request.auth.uid;
+      allow read: if signedIn()
+                  && (resource.data.userId == request.auth.uid || isAdmin());
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // Categories — any signed-in user can browse; only admins can add, edit
+    // or delete categories.
+    match /categories/{categoryId} {
+      allow read: if signedIn();
+      allow create: if isAdmin();
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // Platform settings — single document; only admins can write it.
+    match /settings/{docId} {
+      allow read: if signedIn();
+      allow create: if isAdmin();
+      allow update: if isAdmin();
+      allow delete: if false;
+    }
+
+    // Favorite providers — a customer manages their own saved providers.
+    // `favoriteProviders/{docId}` carries { customerId, providerId }.
+    match /favoriteProviders/{favoriteId} {
+      allow create: if signedIn()
+                    && request.resource.data.customerId == request.auth.uid;
+      allow read: if signedIn()
+                  && (resource.data.customerId == request.auth.uid
+                      || resource.data.providerId == request.auth.uid
+                      || isAdmin());
+      allow update: if signedIn() && resource.data.customerId == request.auth.uid;
+      allow delete: if signedIn()
+                    && (resource.data.customerId == request.auth.uid || isAdmin());
+    }
+
+    // Referrals — each referrer owns their `referrals/{uid}` stats document.
+    match /referrals/{userId} {
+      allow create: if signedIn() && request.auth.uid == userId;
+      allow read: if signedIn() && (request.auth.uid == userId || isAdmin());
+      allow update: if signedIn() && request.auth.uid == userId;
+      allow delete: if false;
+    }
+
+    // Referral claims — a signed-in user records that they used a code once.
+    // `referralClaims/{claimId}` carries { code, referrerId, friendId }.
+    match /referralClaims/{claimId} {
+      allow create: if signedIn()
+                    && request.resource.data.friendId == request.auth.uid;
+      allow read: if signedIn() && (resource.data.friendId == request.auth.uid
+                    || resource.data.referrerId == request.auth.uid
+                    || isAdmin());
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}
